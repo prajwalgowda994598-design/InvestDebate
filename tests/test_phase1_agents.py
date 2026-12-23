@@ -343,13 +343,10 @@ class TestAnalystMerge:
 
 class TestPhase1Workflow:
     def test_graph_has_phase1_nodes(self):
-        """Compiled graph must include all four specialist nodes."""
+        """Compiled graph must include the parallel specialists node and the merge node."""
         from app.graph.workflow import debate_graph
         nodes = set(debate_graph.nodes)
-        assert "fundamentals_analyst" in nodes
-        assert "news_analyst" in nodes
-        assert "sentiment_analyst" in nodes
-        assert "chart_reader" in nodes
+        assert "specialists" in nodes
         assert "analyst" in nodes
 
     def test_full_pipeline_phase1(self):
@@ -410,12 +407,11 @@ class TestPhase1Workflow:
             (verdict, None),      # Judge
         ]
 
-        def mock_cs(*args, **kwargs):
-            return queue.pop(0) if queue else (verdict, None)
+        from tests._mocks import typed_queue_mock
+        mock_cs = typed_queue_mock(queue, (verdict, None))
 
         with patch("app.tools.market_data.yf.Ticker", return_value=mock_ticker), \
              patch("app.tools.news.feedparser.parse", return_value=mock_feed), \
-             patch("app.tools.edgar.requests.get", side_effect=Exception("skip")), \
              patch("app.agents.fundamentals.reasoning_client",   MagicMock()), \
              patch("app.agents.news_analyst.reasoning_client",   MagicMock()), \
              patch("app.agents.sentiment.fast_client",           MagicMock()), \
@@ -450,4 +446,5 @@ class TestPhase1Workflow:
         assert "FundamentalsAnalyst" in agent_names
         assert "NewsAnalyst" in agent_names
         assert "SentimentAnalyst" in agent_names
+        assert "ChartReader" in agent_names
         assert "Analyst" in agent_names

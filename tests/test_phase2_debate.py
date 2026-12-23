@@ -749,8 +749,8 @@ class TestFullDebateWorkflow:
             (verdict, None),      # Judge
         ]
 
-        def mock_cs(*args, **kwargs):
-            return queue.pop(0) if queue else (verdict, None)
+        from tests._mocks import typed_queue_mock
+        mock_cs = typed_queue_mock(queue, (verdict, None))
 
         with (
             patch("app.tools.market_data.yf.Ticker", return_value=mock_ticker),
@@ -819,7 +819,8 @@ class TestFullDebateWorkflow:
         verdict = _mock_verdict()
 
         q = [(fb,None),(nb,None),(sb,None),(brief,None),(bull,None),(bear,None),(bull_r,None),(bear_r,None),(verdict,None)]
-        def mock_cs(*a, **kw): return q.pop(0) if q else (verdict, None)
+        from tests._mocks import typed_queue_mock
+        mock_cs = typed_queue_mock(q, (verdict, None))
 
         with (
             patch("app.tools.market_data.yf.Ticker", return_value=mock_ticker),
@@ -871,7 +872,8 @@ class TestFullDebateWorkflow:
         verdict = _mock_verdict()
 
         q = [(fb,None),(nb,None),(sb,None),(brief,None),(bull,None),(bear,None),(bull_r,None),(bear_r,None),(verdict,None)]
-        def mock_cs(*a, **kw): return q.pop(0) if q else (verdict, None)
+        from tests._mocks import typed_queue_mock
+        mock_cs = typed_queue_mock(q, (verdict, None))
 
         with (
             patch("app.tools.market_data.yf.Ticker", return_value=mock_ticker),

@@ -49,6 +49,18 @@ def no_real_env(monkeypatch):
 
 
 @pytest.fixture(autouse=True, scope="function")
+def clear_research_cache():
+    """
+    Empty the Researcher's per-ticker evidence cache before and after each test so
+    cached packs from one test (same ticker, different mocks) never leak into another.
+    """
+    from app.agents.researcher import _research_cache
+    _research_cache.clear()
+    yield
+    _research_cache.clear()
+
+
+@pytest.fixture(autouse=True, scope="function")
 def disable_llm_cache():
     """
     Disable the LLM disk cache for every test.

@@ -801,3 +801,62 @@ class TestConfidenceFixes:
         pattern = re.compile(r"^fundamental '([^']+)' not available for (.+)$")
         for e in errors:
             assert pattern.match(e), f"Pattern mismatch: {e!r}"
+
+
+# ── Unit mismatch & Nifty alpha signal agreement ──────────────────────────────
+
+class TestUnitMismatchAndNiftyAlpha:
+    def test_unit_mismatch_lakh_crore_vs_raw_inr_caught(self):
+        """
+        If evidence stores raw INR (e.g. 18.5e12) and a claim quotes 18.5 lakh crore
+        without matching the stored number, the fact-check gate must flag it.
+        """
+        from app.graph.state import Argument, GraphState
+        from app.verify.fact_check import run_fact_check
+
+        ev = Evidence(
+            id="E1",
+            type="fundamental",
+            source="yfinance",
+            date=date.today(),
+            value_or_text=18_500_000_000_000.0,
+            unit="INR",
+            description="Market Cap",
+        )
+        bull = Argument(
+            claims=["Market cap is 18.5 lakh crore (E1)."],
+            summary="Strong large-cap.",
+        )
+        state = GraphState(ticker="RELIANCE.NS", evidence_pack=[ev], bull_case=bull)
+        result = run_fact_check(state)
+        assert len(result.failures) >= 1
+
+    def test_nifty_alpha_bullish_and_bearish_in_signal_agreement(self):
+        from app.graph.state import GraphState, JudgeVerdict, SubScores
+        from app.verify.confidence import _signal_agreement
+
+        verdict = JudgeVerdict(
+            verdict="BUY",
+            reasoning="r",
+            bull_points=["a (E1)", "b (E1)", "c (E1)"],
+            bear_points=["x (E1)", "y (E1)", "z (E1)"],
+            key_risks=["r (E1)"],
+            sub_scores=SubScores(fundamentals=8.0, growth=7.0, valuation=6.0, sentiment=6.0, technicals=None),
+        )
+        fund_ev = Evidence(id="E1", type="fundamental", source="yf", date=date.today(), value_or_text=25.0, description="P/E")
+        news_ev = Evidence(id="E2", type="news", source="rss", date=date.today(), value_or_text="Headline", description="")
+
+        # Alpha > +2% -> bullish, agrees with bullish fundamentals (8.0) & sentiment (6.0) -> 1.0
+        nifty_bull = Evidence(id="E3", type="price", source="nse_bse", date=date.today(), value_or_text=4.5, unit="%", description="3M Nifty 50 alpha")
+        s_bull = GraphState(ticker="TCS.NS", evidence_pack=[fund_ev, news_ev, nifty_bull], verdict=verdict)
+        assert _signal_agreement(s_bull) == pytest.approx(1.0)
+
+        # Alpha < -2% -> bearish, disagrees with bullish fundamentals/sentiment -> 0.0
+        nifty_bear = Evidence(id="E3", type="price", source="nse_bse", date=date.today(), value_or_text=-3.5, unit="%", description="3M Nifty 50 alpha")
+        s_bear = GraphState(ticker="TCS.NS", evidence_pack=[fund_ev, news_ev, nifty_bear], verdict=verdict)
+        assert _signal_agreement(s_bear) == pytest.approx(0.0)
+
+        # Alpha in [-2%, +2%] -> neutral -> does not break bullish agreement (1.0)
+        nifty_neut = Evidence(id="E3", type="price", source="nse_bse", date=date.today(), value_or_text=1.0, unit="%", description="3M Nifty 50 alpha")
+        s_neut = GraphState(ticker="TCS.NS", evidence_pack=[fund_ev, news_ev, nifty_neut], verdict=verdict)
+        assert _signal_agreement(s_neut) == pytest.approx(1.0)

@@ -368,7 +368,6 @@ class TestWorkflow:
 
         with patch("app.tools.market_data.yf.Ticker", return_value=mock_ticker), \
              patch("app.tools.news.feedparser.parse", return_value=mock_feed), \
-             patch("app.tools.edgar.requests.get", side_effect=Exception("skip")), \
              patch("app.agents.researcher.fast_client",          None), \
              patch("app.agents.chart_reader.fast_client",        None), \
              patch("app.agents.fundamentals.reasoning_client",   MagicMock()), \
@@ -486,12 +485,11 @@ class TestTraceOrdering:
             (verdict, None),     # Judge
         ]
 
-        def mock_cs(*args, **kwargs):
-            return queue.pop(0) if queue else (verdict, None)
+        from tests._mocks import typed_queue_mock
+        mock_cs = typed_queue_mock(queue, (verdict, None))
 
         with patch("app.tools.market_data.yf.Ticker", return_value=mock_ticker), \
              patch("app.tools.news.feedparser.parse", return_value=mock_feed), \
-             patch("app.tools.edgar.requests.get", side_effect=Exception("skip")), \
              patch("app.agents.researcher.fast_client", None), \
              patch("app.agents.chart_reader.fast_client", None), \
              patch("app.agents.fundamentals.reasoning_client",   MagicMock()), \

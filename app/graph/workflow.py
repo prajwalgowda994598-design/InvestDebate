@@ -3,13 +3,14 @@ app/graph/workflow.py
 ---------------------
 LangGraph StateGraph for the InvestDebate pipeline.
 
-Phase 1 graph — sequential specialist analyst chain:
+Phase 1 graph — parallel specialist analyst fan-out:
 
   Researcher
-    → FundamentalsAnalyst   (price + fundamental evidence)
-    → NewsAnalyst           (news + filing evidence)
-    → SentimentAnalyst      (headlines only; honest about missing social data)
-    → ChartReader           (pure-Python indicators + optional LLM interpretation)
+    → Specialists (one node, four concurrent branches, merged in fixed order)
+        FundamentalsAnalyst   (price + fundamental evidence)
+        NewsAnalyst           (news + filing evidence)
+        SentimentAnalyst      (headlines only; honest about missing social data)
+        ChartReader           (pure-Python indicators + optional LLM interpretation)
     → Analyst (merge)       (synthesises all four briefs into one AnalystBrief)
     → Optimist → Skeptic
     → Optimist-Rebuttal → Skeptic-Rebuttal
@@ -17,13 +18,15 @@ Phase 1 graph — sequential specialist analyst chain:
     → Fact-Check Gate ──► (failures?) ──► Retry Node ──► Judge
                        └─► (pass / max retries) ──► Confidence → END
 
-Sequential design
------------------
-The four specialist nodes run one after another in a straight LangGraph edge
-chain.  LangGraph's StateGraph is synchronous — true node parallelism would
-require the async graph API (LangGraph 0.2+) and significantly more complexity.
-Sequential execution is correct and simpler; each specialist node is also faster
-than the old monolithic Analyst because it focuses on a smaller slice of evidence.
+Parallel specialists
+--------------------
+The four specialists read disjoint slices of the Evidence Pack and are
+independent of each other, so they run concurrently in a thread pool inside a
+single `specialists` node.  A wrapper node (rather than LangGraph fan-out edges)
+is used because every node returns `trace: state.trace + [...]` and the state
+has no reducers — concurrent writes to the same key would raise
+InvalidUpdateError.  Results are merged in a fixed order (Fundamentals, News,
+Sentiment, ChartReader) so the trace is deterministic.
 
 Failed specialist branches are recorded in trace and fetch_errors but do NOT
 abort the pipeline.  The Analyst merge node synthesises whatever is available,
@@ -39,6 +42,8 @@ If verdict is None (all LLM calls failed), run_failed is set True.
 from __future__ import annotations
 
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -60,6 +65,55 @@ from app.verify.fact_check import run_fact_check
 log = logging.getLogger(__name__)
 
 MAX_RETRIES = 2
+
+
+# ── Parallel specialist node ───────────────────────────────────────────────────
+
+_SPECIALISTS = (
+    run_fundamentals_analyst,
+    run_news_analyst,
+    run_sentiment_analyst,
+    run_chart_reader,
+)
+
+
+def run_specialists(state: GraphState) -> dict:
+    """
+    Run the four specialist agents concurrently and merge their updates.
+
+    Each specialist returns a partial update built from the same input state, so
+    list/dict keys are merged by taking only what each branch added:
+      trace / fetch_errors → appended in specialist order
+      reachable_sources    → dict-merged
+      everything else      → written by exactly one specialist
+    """
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(
+        max_workers=len(_SPECIALISTS), thread_name_prefix="specialist"
+    ) as pool:
+        futures = [pool.submit(fn, state) for fn in _SPECIALISTS]
+        results = [f.result() for f in futures]  # propagates exceptions, keeps order
+
+    n_trace = len(state.trace)
+    n_errors = len(state.fetch_errors)
+    merged: dict = {
+        "trace": list(state.trace),
+        "fetch_errors": list(state.fetch_errors),
+        "reachable_sources": dict(state.reachable_sources),
+    }
+    for result in results:
+        for key, value in result.items():
+            if key == "trace":
+                merged["trace"].extend(value[n_trace:])
+            elif key == "fetch_errors":
+                merged["fetch_errors"].extend(value[n_errors:])
+            elif key == "reachable_sources":
+                merged["reachable_sources"].update(value)
+            else:
+                merged[key] = value
+
+    log.info("Specialists finished in %.1fs (parallel)", time.perf_counter() - t0)
+    return merged
 
 
 # ── Rebuttal wrapper nodes ─────────────────────────────────────────────────────
@@ -286,11 +340,8 @@ def build_graph() -> StateGraph:
     # Researcher
     graph.add_node("researcher",            run_researcher)
 
-    # Specialist chain: four nodes run sequentially, each writing a different state key
-    graph.add_node("fundamentals_analyst",  run_fundamentals_analyst)
-    graph.add_node("news_analyst",          run_news_analyst)
-    graph.add_node("sentiment_analyst",     run_sentiment_analyst)
-    graph.add_node("chart_reader",          run_chart_reader)
+    # Specialists: Fundamentals, News, Sentiment, ChartReader run concurrently
+    graph.add_node("specialists",           run_specialists)
 
     # Merge: synthesise specialist briefs into AnalystBrief
     graph.add_node("analyst",              run_analyst)
@@ -309,15 +360,10 @@ def build_graph() -> StateGraph:
 
     # ── Edges ──────────────────────────────────────────────────────────────────
 
-    # Researcher → specialist chain (sequential)
+    # Researcher → specialists (parallel) → merge
     graph.set_entry_point("researcher")
-    graph.add_edge("researcher",           "fundamentals_analyst")
-    graph.add_edge("fundamentals_analyst", "news_analyst")
-    graph.add_edge("news_analyst",         "sentiment_analyst")
-    graph.add_edge("sentiment_analyst",    "chart_reader")
-
-    # Specialist chain → merge
-    graph.add_edge("chart_reader",         "analyst")
+    graph.add_edge("researcher",           "specialists")
+    graph.add_edge("specialists",          "analyst")
 
     # Debate pipeline
     graph.add_edge("analyst",              "optimist")
@@ -357,16 +403,14 @@ def build_simple_graph() -> StateGraph:
 
     Node order reflected in the trace:
       Researcher → FundamentalsAnalyst → NewsAnalyst → SentimentAnalyst
-      → ChartReader → Analyst → Optimist → Skeptic
+      → ChartReader (all four from the parallel specialists node)
+      → Analyst → Optimist → Skeptic
       → Optimist-Rebuttal → Skeptic-Rebuttal → Judge → END
     """
     graph = StateGraph(GraphState)
 
     graph.add_node("researcher",           run_researcher)
-    graph.add_node("fundamentals_analyst", run_fundamentals_analyst)
-    graph.add_node("news_analyst",         run_news_analyst)
-    graph.add_node("sentiment_analyst",    run_sentiment_analyst)
-    graph.add_node("chart_reader",         run_chart_reader)
+    graph.add_node("specialists",          run_specialists)
     graph.add_node("analyst",             run_analyst)
     graph.add_node("optimist",            run_optimist)
     graph.add_node("skeptic",             run_skeptic)
@@ -375,11 +419,8 @@ def build_simple_graph() -> StateGraph:
     graph.add_node("judge",               run_judge)
 
     graph.set_entry_point("researcher")
-    graph.add_edge("researcher",           "fundamentals_analyst")
-    graph.add_edge("fundamentals_analyst", "news_analyst")
-    graph.add_edge("news_analyst",         "sentiment_analyst")
-    graph.add_edge("sentiment_analyst",    "chart_reader")
-    graph.add_edge("chart_reader",         "analyst")
+    graph.add_edge("researcher",           "specialists")
+    graph.add_edge("specialists",          "analyst")
     graph.add_edge("analyst",             "optimist")
     graph.add_edge("optimist",            "skeptic")
     graph.add_edge("skeptic",             "optimist_rebuttal")

@@ -305,6 +305,69 @@ class TestGetTrace:
         api_module._runs.pop("done-run-2", None)
 
 
+# ── GET /api/chart/{ticker} ───────────────────────────────────────────────────
+
+class TestChartEndpoint:
+    def test_requires_auth(self, client):
+        resp = client.get("/api/chart/RELIANCE.NS?range=3M&interval=1d")
+        assert resp.status_code == 401
+
+    def test_returns_mocked_ohlcv(self, client):
+        headers = _register_and_auth(client, "chart@x.com")
+        payload = {
+            "ticker": "RELIANCE.NS",
+            "range": "3M",
+            "interval": "1d",
+            "currency": "INR",
+            "fetched_at": "2026-12-09T10:00:00+00:00",
+            "delayed": True,
+            "intraday": False,
+            "data": [{
+                "time": "2026-12-09",
+                "open": 1280.0,
+                "high": 1290.0,
+                "low": 1275.0,
+                "close": 1284.0,
+                "volume": 1000000,
+            }],
+        }
+        with patch("app.api.fetch_chart_history", return_value=payload):
+            resp = client.get(
+                "/api/chart/reliance?range=3M&interval=1d",
+                headers=headers,
+            )
+        assert resp.status_code == 200
+        assert resp.json()["currency"] == "INR"
+        assert resp.json()["delayed"] is True
+        assert resp.json()["data"][0]["volume"] == 1000000
+
+    def test_rejects_bad_ticker(self, client):
+        headers = _register_and_auth(client, "chartbad@x.com")
+        resp = client.get("/api/chart/AAPL.L?range=3M&interval=1d", headers=headers)
+        assert resp.status_code == 400
+        assert ".NS" in resp.json()["detail"]
+
+    def test_failed_fetch_returns_503(self, client):
+        headers = _register_and_auth(client, "chartfail@x.com")
+        with patch(
+            "app.api.fetch_chart_history",
+            side_effect=RuntimeError("Exchange data source is unavailable"),
+        ):
+            resp = client.get("/api/chart/TCS.NS?range=1M&interval=1d", headers=headers)
+        assert resp.status_code == 503
+        assert "unavailable" in resp.json()["detail"]
+
+    def test_empty_fetch_returns_404(self, client):
+        headers = _register_and_auth(client, "chartempty@x.com")
+        with patch(
+            "app.api.fetch_chart_history",
+            side_effect=LookupError("No chart data was returned"),
+        ):
+            resp = client.get("/api/chart/NOPE.NS?range=3M&interval=1d", headers=headers)
+        assert resp.status_code == 404
+        assert "No chart data" in resp.json()["detail"]
+
+
 # ── GET /health ────────────────────────────────────────────────────────────────
 
 class TestHealth:
@@ -506,12 +569,22 @@ class TestTickerFailFast:
         assert elapsed < 10
 
     def test_rejects_bad_suffix_in_norm_step(self, client):
-        """Unsupported suffixes like .L are rejected by normalize_ticker."""
+        """Unsupported suffixes like .L, .US, or .NE are rejected by normalize_ticker."""
         with patch("app.api._REQUIRE_AUTH", False), \
              patch("app.api.debate_graph") as mock_graph:
             resp = client.post("/analyze", json={"ticker": "RIL.L"})
         assert resp.status_code == 400
-        assert "Only .NS" in resp.json()["detail"]
+        assert ".NS" in resp.json()["detail"] and ".BO" in resp.json()["detail"]
+        assert not mock_graph.invoke.called
+
+    def test_rejects_ne_typo_and_index_symbols(self, client):
+        """Only bare, .NS, and .BO symbols are accepted; .NE and ^NSEI are rejected."""
+        with patch("app.api._REQUIRE_AUTH", False), \
+             patch("app.api.debate_graph") as mock_graph:
+            r1 = client.post("/analyze", json={"ticker": "RELIANCE.NE"})
+            r2 = client.post("/analyze", json={"ticker": "^NSEI"})
+        assert r1.status_code == 400
+        assert r2.status_code == 400
         assert not mock_graph.invoke.called
 
     def test_validation_timeout_does_not_block_request(self, client):
@@ -558,22 +631,25 @@ class TestTickerFailFast:
         assert "unreachable" in detail
         assert "ticker not found" not in detail
 
-    def test_typo_suffix_ne_maps_to_ns(self, client):
-        """RELIANCE.NE (typo) normalises to RELIANCE.NS before validation."""
-        captured: dict = {}
+    def test_bare_and_bse_tickers_normalise_before_validation(self, client):
+        """RELIANCE -> RELIANCE.NS and RELIANCE.BO stays RELIANCE.BO."""
+        captured: list[str] = []
 
         def _capture(ticker):
-            captured["ticker"] = ticker
+            captured.append(ticker)
             return ([{"close": 100.0}], None)
 
         with patch("app.api.validate_ticker", side_effect=_capture), \
              patch("app.api._REQUIRE_AUTH", False), \
              patch("app.api.debate_graph") as mock_graph:
             mock_graph.invoke.return_value = _mock_final_state(ticker="RELIANCE.NS").model_dump()
-            resp = client.post("/analyze", json={"ticker": "RELIANCE.NE"})
+            r1 = client.post("/analyze", json={"ticker": "reliance"})
+            mock_graph.invoke.return_value = _mock_final_state(ticker="RELIANCE.BO").model_dump()
+            r2 = client.post("/analyze", json={"ticker": "reliance.bo"})
 
-        assert resp.status_code == 200
-        assert captured.get("ticker") == "RELIANCE.NS"
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert captured == ["RELIANCE.NS", "RELIANCE.BO"]
 
 
 # ── Phase 4: GET /verdict/{run_id} and GET /evidence/{run_id} ─────────────────

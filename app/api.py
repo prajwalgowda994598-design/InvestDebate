@@ -63,8 +63,12 @@ from app.auth import (
 from app.graph.state import GraphState
 from app.graph.workflow import debate_graph
 from app.tools.market import get_market_today
-from app.tools.market_data import normalize_ticker, validate_ticker
+from app.tools.market_data import fetch_fundamentals, normalize_ticker, validate_ticker
 from app.tools.chart_data import fetch_chart_history
+from app.tools.risk_analyzer import compute_risk_metrics
+from app.verify.source_audit import audit_evidence
+from app.debate_replay import build_replay
+from app.project_chatbot import get_chatbot
 from app.tools.listings import get_listings, get_investors
 import app.scheduler as _scheduler_mod
 
@@ -177,6 +181,10 @@ def _sse(event: str, data: dict | list | str) -> str:
     """Format a single SSE message."""
     payload = json.dumps(data) if not isinstance(data, str) else data
     return f"event: {event}\ndata: {payload}\n\n"
+
+
+def _is_done_event(message: str) -> bool:
+    return message.startswith("event: done\n")
 
 
 def _enqueue(loop: asyncio.AbstractEventLoop, run_id: str, event: str, data) -> None:
@@ -575,7 +583,7 @@ async def stream(run_id: str) -> StreamingResponse:
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=120.0)
                     yield msg
-                    if '"done"' in msg:
+                    if _is_done_event(msg):
                         break
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
@@ -593,7 +601,7 @@ async def stream(run_id: str) -> StreamingResponse:
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=120.0)
                     yield msg
-                    if '"done"' in msg:
+                    if _is_done_event(msg):
                         break
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
@@ -659,7 +667,7 @@ async def stream(run_id: str) -> StreamingResponse:
                 try:
                     msg = await asyncio.wait_for(q.get(), timeout=120.0)
                     yield msg
-                    if '"done"' in msg:
+                    if _is_done_event(msg):
                         break
                 except asyncio.TimeoutError:
                     yield ": keep-alive\n\n"
@@ -798,6 +806,45 @@ async def get_evidence(
 
 
 @app.get(
+    "/verification/{run_id}",
+    summary="Audit sources and freshness of a run's evidence",
+    description=(
+        "Group the run's evidence by source, bucket each item by age "
+        "(recent / aging / stale; fundamentals are `as_of_unknown` because they are "
+        "stamped with the fetch date) and list factual notes.\n\n"
+        "- **202** — run still in progress.\n"
+        "- **404** — not found or belongs to another user."
+    ),
+    tags=["traces"],
+)
+async def get_verification(
+    run_id: str,
+    user: dict = Depends(current_user),
+) -> dict:
+    state = _load_state(run_id, user)
+    return {"run_id": run_id, "ticker": state.ticker, **audit_evidence(state.evidence_pack)}
+
+
+@app.get(
+    "/api/debate/{run_id}",
+    summary="Debate replay for a finished run",
+    description=(
+        "Return the stored debate as two rounds (opening claims, then rebuttals) plus the "
+        "Judge's verdict and reasoning, with every cited evidence ID checked against the "
+        "run's evidence pack. A replay of saved output, not a live feed.\n\n"
+        "- **202** — run still in progress.\n"
+        "- **404** — not found or belongs to another user."
+    ),
+    tags=["traces"],
+)
+async def get_debate_replay(
+    run_id: str,
+    user: dict = Depends(current_user),
+) -> dict:
+    return build_replay(_load_state(run_id, user))
+
+
+@app.get(
     "/api/chart/{ticker}",
     summary="OHLCV chart history",
     description=(
@@ -835,6 +882,42 @@ async def chart_history(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc))
     return result
+
+
+@app.get(
+    "/api/risk/{ticker}",
+    summary="Risk metrics",
+    description=(
+        "Volatility, drawdown, Sharpe, Sortino, 95% VaR and a leverage/liquidity "
+        "health score from 1 year of daily closes plus yfinance fundamentals. "
+        "Educational heuristics, not advice."
+    ),
+    tags=["market"],
+)
+async def risk_analysis(
+    ticker: str,
+    user: dict = Depends(current_user),
+) -> dict:
+    try:
+        normalized = normalize_ticker(ticker)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        chart = await asyncio.to_thread(fetch_chart_history, normalized, "1Y", "1d")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    fundamentals, _errors = await asyncio.to_thread(fetch_fundamentals, normalized)
+    try:
+        metrics = compute_risk_metrics([bar["close"] for bar in chart["data"]], fundamentals)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"ticker": normalized, **metrics}
 
 
 @app.get(
@@ -877,6 +960,55 @@ async def market_listings() -> dict:
 )
 async def investors() -> dict:
     return get_investors()
+
+
+class ChatRequest(BaseModel):
+    """Request body for POST /api/chat."""
+
+    question: str = ""
+    clear_history: bool = False
+
+
+@app.post(
+    "/api/chat",
+    summary="Ask the project chatbot",
+    description=(
+        "Answer a question about the InvestDebate codebase using retrieval over "
+        "the project's source and docs. Conversation history is kept per user. "
+        "Send `clear_history: true` to reset it."
+    ),
+    tags=["chat"],
+)
+async def chat(req: ChatRequest, user: dict = Depends(current_user)) -> dict:
+    chatbot = get_chatbot()
+    if req.clear_history:
+        chatbot.clear_history(user["id"])
+        if not req.question.strip():
+            return {"cleared": True}
+    question = req.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+    # answer() indexes on first use and makes a blocking LLM call.
+    result = await asyncio.to_thread(chatbot.answer, question, user["id"])
+    return {**result, "conversation_id": f"conv_{user['id']}"}
+
+
+@app.get(
+    "/api/chat/history",
+    summary="Project chatbot conversation history",
+    tags=["chat"],
+)
+async def chat_history(user: dict = Depends(current_user)) -> dict:
+    return {
+        "messages": [
+            {
+                "role": m.role,
+                "content": m.content,
+                "timestamp": m.timestamp.isoformat() if m.timestamp else None,
+            }
+            for m in get_chatbot().get_history(user["id"])
+        ],
+    }
 
 
 @app.get(

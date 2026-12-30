@@ -550,8 +550,9 @@ class TestFactCheckGateRouting:
         merged = GraphState(**{**state.model_dump(), **updates})
         assert _gate_routing(merged) == "confidence"
 
-    def test_bad_state_routes_to_retry(self):
-        from app.graph.workflow import _gate_routing, run_fact_check_gate
+    def test_bad_judge_output_routes_to_retry_when_enabled(self, monkeypatch):
+        from app.graph import workflow
+        monkeypatch.setattr(workflow, "MAX_RETRIES", 1)
         state = self._make_clean_state()
         # Inject a fake evidence ID into the verdict
         bad_verdict = JudgeVerdict(
@@ -565,10 +566,73 @@ class TestFactCheckGateRouting:
             ),
         )
         bad_state = GraphState(**{**state.model_dump(), "verdict": bad_verdict})
-        updates = run_fact_check_gate(bad_state)
+        updates = workflow.run_fact_check_gate(bad_state)
         merged = GraphState(**{**bad_state.model_dump(), **updates})
-        # Should route to retry since retry_count=0 < MAX_RETRIES=2
-        assert _gate_routing(merged) == "retry"
+        assert workflow._gate_routing(merged) == "retry"
+
+    def test_bad_agent_claim_does_not_retry_judge(self, monkeypatch):
+        from app.graph import workflow
+        monkeypatch.setattr(workflow, "MAX_RETRIES", 1)
+        state = self._make_clean_state()
+        bad_bull = Argument(claims=["P/E is 999.0 (E1)"])
+        state = GraphState(**{**state.model_dump(), "bull_case": bad_bull})
+        validation = workflow.run_citation_validator(state)
+        validated = GraphState(**{**state.model_dump(), **validation})
+        updates = workflow.run_fact_check_gate(validated)
+        merged = GraphState(**{**validated.model_dump(), **updates})
+        assert any(failure.startswith("Optimist ") for failure in merged.fact_check_failures)
+        assert workflow._gate_routing(merged) == "confidence"
+
+    def test_citation_validator_filters_bad_claims_and_keeps_failures_in_confidence(self):
+        from app.graph.workflow import run_citation_validator, run_confidence
+
+        state = GraphState(
+            ticker="INFY.NS",
+            evidence_pack=[_ev("E7", 14.42743)],
+            bull_case=Argument(
+                claims=[
+                    "P/E is 14.43 (E7)",
+                    "P/E is 8.567 (E7)",
+                ]
+            ),
+            bear_case=Argument(
+                claims=[
+                    "P/E is 14.427 (E7)",
+                    "Competitive pressure is material",
+                ],
+                rebuttal="The multiple is only 1.974 (E7)",
+            ),
+        )
+
+        updates = run_citation_validator(state)
+        assert updates["bull_case"].claims == ["P/E is 14.43 (E7)"]
+        assert updates["bear_case"].claims == ["P/E is 14.427 (E7)"]
+        assert updates["bear_case"].rebuttal is None
+        assert len(updates["citation_validation_failures"]) == 3
+        assert any("8.567" in failure for failure in updates["citation_validation_failures"])
+        assert any("no evidence citation" in failure for failure in updates["citation_validation_failures"])
+
+        verdict = JudgeVerdict(
+            verdict="HOLD",
+            reasoning="Insufficient validated debate evidence.",
+            bull_points=["Bull point (E7)", "Bull point (E7)", "Bull point (E7)"],
+            bear_points=["Bear point (E7)", "Bear point (E7)", "Bear point (E7)"],
+            key_risks=["Risk (E7)"],
+            sub_scores=SubScores(),
+        )
+        validated_state = GraphState(
+            **{
+                **state.model_dump(),
+                **updates,
+                "verdict": verdict,
+            }
+        )
+        confidence_updates = run_confidence(validated_state)
+        assert confidence_updates["confidence"].fact_check_pass_rate < 1.0
+        assert any(
+            "unverifiable citation(s)" in error
+            for error in confidence_updates["fetch_errors"]
+        )
 
     def test_max_retries_exhausted_routes_to_confidence(self):
         from app.graph.workflow import MAX_RETRIES, _gate_routing
@@ -580,6 +644,27 @@ class TestFactCheckGateRouting:
             retry_count=MAX_RETRIES,
         )
         assert _gate_routing(state) == "confidence"
+
+    def test_confidence_reports_unverified_citations_without_claiming_they_were_stripped(
+        self, monkeypatch
+    ):
+        from app.graph import workflow
+        monkeypatch.setattr(workflow, "MAX_RETRIES", 0)
+        state = self._make_clean_state()
+        state = GraphState(
+            **{
+                **state.model_dump(),
+                "bull_case": Argument(claims=["P/E is 999.0 (E1)"]),
+            }
+        )
+        validation = workflow.run_citation_validator(state)
+        state = GraphState(**{**state.model_dump(), **validation})
+
+        updates = workflow.run_confidence(state)
+        errors = updates["fetch_errors"]
+        warning = next(error for error in errors if "unverifiable citation(s)" in error)
+        assert "remain" in warning
+        assert "stripped" not in warning
 
 
 # ── New tests: confidence fixes (all 6 items) ─────────────────────────────────

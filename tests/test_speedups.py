@@ -14,6 +14,8 @@ import time
 from datetime import date, timedelta
 from unittest.mock import patch
 
+import pytest
+
 from app.cache import DataCache
 from app.graph.state import AgentCall, GraphState
 
@@ -68,6 +70,12 @@ def _price_rows() -> list[dict]:
 
 
 class TestResearcherCache:
+    @pytest.fixture(autouse=True)
+    def _use_enabled_cache(self, monkeypatch):
+        from app.agents import researcher
+
+        monkeypatch.setattr(researcher, "_research_cache", DataCache(ttl_sec=300))
+
     def _run(self, ticker="AAPL", prices=None, fund=None, headlines=None):
         from app.agents.researcher import run_researcher
         prices = (_price_rows(), None) if prices is None else prices
@@ -159,16 +167,20 @@ class TestRunSpecialists:
         assert out["sentiment_brief"] == "SentimentAnalyst-result"
         assert out["technicals"] == "ChartReader-result"
 
-    def test_exception_in_one_specialist_propagates(self):
+    def test_exception_in_one_specialist_is_reported_without_losing_other_results(self):
         from app.graph import workflow
-        import pytest
 
         def boom(state):
             raise RuntimeError("specialist exploded")
 
         fakes = (_fake_specialist("A", "fundamentals_brief", 0), boom)
-        with patch.object(workflow, "_SPECIALISTS", fakes), pytest.raises(RuntimeError):
-            workflow.run_specialists(GraphState(ticker="T"))
+        with patch.object(workflow, "_SPECIALISTS", fakes):
+            out = workflow.run_specialists(GraphState(ticker="T"))
+
+        assert out["fundamentals_brief"] == "A-result"
+        assert "NewsAnalyst: specialist failed: specialist exploded" in out["fetch_errors"]
+        assert out["trace"][-1].agent == "NewsAnalyst"
+        assert out["trace"][-1].output_summary == "FAILED: specialist exploded"
 
     def test_graphs_wire_specialists_node(self):
         from app.graph.workflow import debate_graph, simple_debate_graph

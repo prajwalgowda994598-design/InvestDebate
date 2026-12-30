@@ -134,6 +134,7 @@ def _register_and_auth(client, email="analyst@x.com", password="pass12345") -> d
 
 
 class TestAnalyze:
+    @pytest.mark.usefixtures("auth_required")
     def test_requires_auth_by_default(self, client):
         """/analyze without a token returns 401 when REQUIRE_AUTH=true."""
         resp = client.post("/analyze", json={"ticker": "AAPL"})
@@ -152,11 +153,11 @@ class TestAnalyze:
         assert data["ticker"] == "RELIANCE.NS"
         assert "message" in data
 
+    @pytest.mark.usefixtures("auth_disabled")
     def test_rejects_empty_ticker(self, client):
         # Empty ticker check fires before auth; patch REQUIRE_AUTH off so we
         # test the validation logic independently of the token requirement.
-        with patch("app.api._REQUIRE_AUTH", False):
-            resp = client.post("/analyze", json={"ticker": ""})
+        resp = client.post("/analyze", json={"ticker": ""})
         assert resp.status_code == 400
 
     def test_normalises_ticker_to_uppercase(self, client):
@@ -368,6 +369,97 @@ class TestChartEndpoint:
         assert "No chart data" in resp.json()["detail"]
 
 
+# ── GET /api/risk/{ticker} ────────────────────────────────────────────────────
+
+class TestRiskEndpoint:
+    @staticmethod
+    def _chart(n=120):
+        import random
+        rng, p, bars = random.Random(2), 100.0, []
+        for i in range(n):
+            p *= 1 + rng.gauss(0.0003, 0.012)
+            bars.append({"time": f"2026-01-{i % 28 + 1:02d}", "close": p})
+        return {"data": bars}
+
+    def test_requires_auth(self, client):
+        assert client.get("/api/risk/TCS.NS").status_code == 401
+
+    def test_returns_metrics(self, client):
+        headers = _register_and_auth(client, "risk@x.com")
+        with patch("app.api.fetch_chart_history", return_value=self._chart()), \
+             patch("app.api.fetch_fundamentals",
+                   return_value=({"Debt/Equity": 45.0, "Current Ratio": 2.0}, [])):
+            resp = client.get("/api/risk/tcs", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ticker"] == "TCS.NS"
+        assert body["debt_to_equity"] == 0.45
+        assert body["risk_level"] in {"low", "moderate", "high", "very_high"}
+
+    def test_short_history_is_422(self, client):
+        headers = _register_and_auth(client, "riskshort@x.com")
+        with patch("app.api.fetch_chart_history", return_value=self._chart(10)), \
+             patch("app.api.fetch_fundamentals", return_value=({}, [])):
+            resp = client.get("/api/risk/TCS.NS", headers=headers)
+        assert resp.status_code == 422
+
+    def test_upstream_failure_is_503(self, client):
+        headers = _register_and_auth(client, "riskfail@x.com")
+        with patch("app.api.fetch_chart_history", side_effect=RuntimeError("source unavailable")):
+            resp = client.get("/api/risk/TCS.NS", headers=headers)
+        assert resp.status_code == 503
+
+
+# ── GET /verification/{run_id} ────────────────────────────────────────────────
+
+class TestVerificationEndpoint:
+    def test_requires_auth(self, client):
+        assert client.get("/verification/any-run").status_code == 401
+
+    def test_returns_audit_for_run(self, client):
+        headers = _register_and_auth(client, "audit@x.com")
+        state = _mock_final_state(ticker="TCS.NS", run_id="audit-1")
+        with patch("app.api._load_state", return_value=state):
+            resp = client.get("/verification/audit-1", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["run_id"] == "audit-1" and body["ticker"] == "TCS.NS"
+        assert body["total_items"] == 1
+        assert body["summary"]["as_of_unknown"] == 1
+        assert body["sources"][0]["name"] == "yf"
+
+    def test_unknown_run_is_404(self, client):
+        headers = _register_and_auth(client, "audit404@x.com")
+        resp = client.get("/verification/nonexistent-run", headers=headers)
+        assert resp.status_code == 404
+
+
+# ── GET /api/debate/{run_id} ──────────────────────────────────────────────────
+
+class TestDebateReplayEndpoint:
+    def test_requires_auth(self, client):
+        assert client.get("/api/debate/any-run").status_code == 401
+
+    def test_returns_rounds_and_judge(self, client):
+        from app.graph.state import Argument
+        headers = _register_and_auth(client, "room@x.com")
+        state = _mock_final_state(ticker="TCS.NS", run_id="room-1").model_copy(update={
+            "bull_case": Argument(claims=["Margins (E1)"], rebuttal="Still true (E1)"),
+            "bear_case": Argument(claims=["Valuation (E1)"], rebuttal="Rich"),
+        })
+        with patch("app.api._load_state", return_value=state):
+            resp = client.get("/api/debate/room-1", headers=headers)
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ticker"] == "TCS.NS"
+        assert [r["round"] for r in body["rounds"]] == [1, 2]
+        assert body["judge"]["verdict"] == "HOLD" and body["judge"]["confidence"] == 62
+
+    def test_unknown_run_is_404(self, client):
+        headers = _register_and_auth(client, "room404@x.com")
+        assert client.get("/api/debate/nonexistent-run", headers=headers).status_code == 404
+
+
 # ── GET /health ────────────────────────────────────────────────────────────────
 
 class TestHealth:
@@ -385,6 +477,28 @@ class TestStream:
     def test_returns_404_for_unknown_run(self, client):
         resp = client.get("/stream/unknown-run-id")
         assert resp.status_code == 404
+
+    def test_live_stream_closes_after_plain_string_done_event(self, client):
+        import asyncio
+        import app.api as api_module
+
+        run_id = "live-done-event-run"
+
+        async def consume_live_stream():
+            api_module._runs[run_id] = None
+            queue = asyncio.Queue()
+            queue.put_nowait(api_module._sse("done", "done"))
+            api_module._sse_queues[run_id] = queue
+
+            response = await api_module.stream(run_id)
+            return [chunk async for chunk in response.body_iterator]
+
+        try:
+            chunks = asyncio.run(asyncio.wait_for(consume_live_stream(), timeout=1))
+            assert chunks == [api_module._sse("done", "done")]
+        finally:
+            api_module._runs.pop(run_id, None)
+            api_module._sse_queues.pop(run_id, None)
 
     def test_sse_endpoint_returns_200_and_done(self, client):
         """
